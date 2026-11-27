@@ -41,6 +41,11 @@ std::unique_ptr<mlir::Pass> createFusionPass(ChangeCounter *Changed = nullptr);
 /// for each statement.
 std::unique_ptr<mlir::Pass> createFissionPass(ChangeCounter *Changed = nullptr);
 
+/// Prefetches in the innermost cir.for loops of a function what their loads
+/// read Distance iterations later.
+std::unique_ptr<mlir::Pass> createPrefetchPass(unsigned Distance,
+                                               ChangeCounter *Changed = nullptr);
+
 /// Adds the passes of dce.
 void addDCEPasses(mlir::OpPassManager &PM);
 

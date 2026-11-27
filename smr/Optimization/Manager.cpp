@@ -99,6 +99,13 @@ int Manager::run(mlir::ModuleOp Module,
       PM.addPass(createUnrollFullPass(*MaxTripCount, NewCounter(OptName)));
       break;
     }
+    case PREFETCH: {
+      auto Distance = getUnsignedArg(OptSpec, 8);
+      if (!Distance)
+        return 1;
+      PM.addPass(createPrefetchPass(*Distance, NewCounter(OptName)));
+      break;
+    }
     case TILING: {
       auto Size = getUnsignedArg(OptSpec, 32);
       if (!Size)

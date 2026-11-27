@@ -25,21 +25,6 @@ mlir::Value load(mlir::OpBuilder &Builder, mlir::Location Loc,
                              Slot.getResult());
 }
 
-/// Clones the operations that compute Value inside Home, which is a block that
-/// does not dominate the insertion point, and returns the clone of Value.
-mlir::Value cloneValue(mlir::OpBuilder &Builder, mlir::Value Value,
-                       mlir::Block *Home, mlir::IRMapping &Mapping) {
-  mlir::Operation *Def = Value.getDefiningOp();
-  if (!Def || Def->getBlock() != Home)
-    return Value;
-  if (Mapping.contains(Value))
-    return Mapping.lookup(Value);
-  for (mlir::Value Operand : Def->getOperands())
-    cloneValue(Builder, Operand, Home, Mapping);
-  Builder.clone(*Def, Mapping);
-  return Mapping.lookup(Value);
-}
-
 /// The IV values a tile covers: Size * step of them.
 int64_t getSpan(const CanonicalLoop &Loop, unsigned Size) {
   return static_cast<int64_t>(Size) * Loop.Step;

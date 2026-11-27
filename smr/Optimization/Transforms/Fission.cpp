@@ -10,20 +10,6 @@
 namespace optimization {
 namespace {
 
-/// The block that holds the statements of the body. clang wraps the body of a
-/// loop written with braces in a scope.
-mlir::Block &getStatements(cir::ForOp For) {
-  mlir::Block &Body = For.getBody().front();
-  if (!llvm::hasSingleElement(Body.without_terminator()))
-    return Body;
-  auto Scope = mlir::dyn_cast<cir::ScopeOp>(Body.front());
-  if (!Scope || Scope->getNumResults() != 0 ||
-      !Scope.getScopeRegion().hasOneBlock())
-    return Body;
-  mlir::Block &Inner = Scope.getScopeRegion().front();
-  return mlir::isa<cir::YieldOp>(Inner.getTerminator()) ? Inner : Body;
-}
-
 /// An operation that does something besides computing a value: a store, a call,
 /// a volatile load. Each of them anchors a statement.
 bool isRoot(mlir::Operation &Op) {
@@ -109,7 +95,7 @@ unsigned fission(CanonicalLoop Loop) {
   if (!Loop.LowerBound)
     return 1;
   cir::ForOp For = Loop.Loop;
-  auto Groups = splitBody(getStatements(For));
+  auto Groups = splitBody(getBodyStatements(For));
   if (!Groups || Groups->size() < 2)
     return 1;
 
@@ -118,8 +104,8 @@ unsigned fission(CanonicalLoop Loop) {
 
   // Put the statements directly in the body, so the copies have the same shape.
   mlir::Block &Body = For.getBody().front();
-  if (&getStatements(For) != &Body) {
-    mlir::Block &Inner = getStatements(For);
+  if (&getBodyStatements(For) != &Body) {
+    mlir::Block &Inner = getBodyStatements(For);
     mlir::Operation *Scope = Inner.getParentOp();
     Inner.getTerminator()->erase();
     Body.getOperations().splice(Scope->getIterator(), Inner.getOperations());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
+#include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/SmallVector.h"
 #include <optional>
 #include <string>
@@ -43,5 +44,15 @@ std::optional<CanonicalLoop> matchCanonicalLoop(cir::ForOp Loop,
 /// The canonical loops of Func that contain no other loop and whose body is a
 /// single block.
 llvm::SmallVector<CanonicalLoop> getInnermostCanonicalLoops(cir::FuncOp Func);
+
+/// The block that holds the statements of the body of Loop. clang wraps the
+/// body of a loop written with braces in a scope, and this is the block of that
+/// scope.
+mlir::Block &getBodyStatements(cir::ForOp Loop);
+
+/// Clones the operations that compute Value inside Home, which is a block that
+/// does not dominate the insertion point, and returns the clone of Value.
+mlir::Value cloneValue(mlir::OpBuilder &Builder, mlir::Value Value,
+                       mlir::Block *Home, mlir::IRMapping &Mapping);
 
 } // namespace optimization
