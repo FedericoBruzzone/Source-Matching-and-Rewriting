@@ -7,6 +7,7 @@ void registerUnrollPass();
 void registerTilingPass();
 void registerFusionPass();
 void registerFissionPass();
+void registerPrefetchPass();
 void registerDCEPipeline();
 void registerInlinePass();
 void registerLICMPass();
@@ -24,6 +25,7 @@ void registerSmrPasses() {
   registerTilingPass();
   registerFusionPass();
   registerFissionPass();
+  registerPrefetchPass();
   registerDCEPipeline();
   registerInlinePass();
   registerLICMPass();
