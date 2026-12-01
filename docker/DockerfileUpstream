@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     cmake \
     git \
+    lld \
     g++ \
     python3 \
     libboost-serialization-dev \
@@ -19,9 +20,12 @@ RUN apt-get update && apt-get install -y \
     python3-setuptools \
  && rm -rf /var/lib/apt/lists/*
 
+# LLVM requires CMake 3.31 or newer, Ubuntu 22.04 ships 3.22
+RUN pip3 install --no-cache-dir 'cmake>=3.31'
+
 # Clone upstream llvm-project directly
 WORKDIR /opt
-RUN git clone --filter=blob:none https://github.com/llvm/llvm-project.git && cd llvm-project && git checkout a2d33dd8be
+RUN git clone --filter=blob:none https://github.com/llvm/llvm-project.git && cd llvm-project && git checkout 38f8c125366610ebc390de46895c1c0b068c5273
 
 # Build LLVM + Clang + MLIR + Flang + LLD
 WORKDIR /opt/llvm-project
@@ -30,6 +34,7 @@ RUN cmake -G Ninja -S ./llvm -B ./build \
  -DCMAKE_BUILD_TYPE=Release \
  -DCMAKE_INSTALL_PREFIX="${LLVM_INST_DIR}" \
  -DLLVM_ENABLE_ASSERTIONS=ON \
+ -DLLVM_USE_LINKER=lld \
  -DLLVM_ENABLE_PROJECTS="clang;mlir;flang;lld" \
  -DCLANG_ENABLE_CIR=ON \
  -DLLVM_ENABLE_RTTI=ON \
@@ -46,6 +51,10 @@ RUN ninja -j2 -C ./build install \
 RUN ln -sf ${LLVM_INST_DIR}/bin/flang-new ${LLVM_INST_DIR}/bin/flang
 
 RUN ln -s /usr/local/bin/lit "${LLVM_INST_DIR}/bin/llvm-lit"
+
+# smr-helper configures with clang-20, the installed compiler is now clang-24
+RUN ln -sf ${LLVM_INST_DIR}/bin/clang ${LLVM_INST_DIR}/bin/clang-20 \
+ && ln -sf ${LLVM_INST_DIR}/bin/clang++ ${LLVM_INST_DIR}/bin/clang++-20
 
 WORKDIR /root
 
