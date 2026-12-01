@@ -1,5 +1,4 @@
-$pipeline = [tiling(64)]
-
+$pipe_tiling = [tiling(64), vectorize]
 c {
 void sgemm_nn(int M, int N, int K, float ALPHA, 
         float *A, int lda, 
@@ -16,7 +15,7 @@ void sgemm_nn(int M, int N, int K, float ALPHA,
         }
     }
 }
-} [$pipeline]
+} [$pipe_tiling]
 c {
 void sgemm_nt(int M, int N, int K, float ALPHA, 
         float *A, int lda, 
@@ -34,7 +33,7 @@ void sgemm_nt(int M, int N, int K, float ALPHA,
         }
     }
 }
-} [$pipeline]
+} [$pipe_tiling]
 c {
 void sgemm_tn(int M, int N, int K, float ALPHA, 
         float *A, int lda, 
@@ -51,7 +50,7 @@ void sgemm_tn(int M, int N, int K, float ALPHA,
         }
     }
 }
-} [$pipeline]
+} [$pipe_tiling]
 
 c {
 void sgemm_tt(int M, int N, int K, float ALPHA, 
@@ -70,4 +69,4 @@ void sgemm_tt(int M, int N, int K, float ALPHA,
         }
     }
 }
-} [$pipeline]
+} [$pipe_tiling]

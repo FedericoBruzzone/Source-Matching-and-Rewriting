@@ -25,8 +25,9 @@ enum Opt {
   MEM2REG,
   FAST_MATH,
   FUSION,
-  FISSION
-  UNROLL_FULL
+  FISSION,
+  UNROLL_FULL,
+  PREFETCH
 };
 
 /// Metadata structure for an optimization pass.
@@ -37,7 +38,7 @@ struct OptimizationInfo {
 };
 
 /// Table of valid optimization passes and their descriptions.
-const std::array<OptimizationInfo, 15> Optimizations = {{
+const std::array<OptimizationInfo, 16> Optimizations = {{
     {UNROLL, "unroll", "Loop unrolling optimization"},
     {TILING, "tiling", "Loop tiling optimization"},
     {VECTORIZE, "vectorize", "Vectorization optimization"},
@@ -51,8 +52,9 @@ const std::array<OptimizationInfo, 15> Optimizations = {{
     {MEM2REG, "mem2reg", "Promote memory allocations to SSA registers"},
     {FAST_MATH, "fast_math", "Fast math optimizations"},
     {FUSION, "fusion", "Loop fusion optimization"},
-    {FISSION, "fission", "Loop fission optimization"}
-    {UNROLL_FULL, "unroll_full", "Full unrolling of loops with a small known trip count"}
+    {FISSION, "fission", "Loop fission optimization"},
+    {UNROLL_FULL, "unroll_full", "Full unrolling of loops with a small known trip count"},
+    {PREFETCH, "prefetch", "Software prefetch of the data the loop reads a few iterations later"}
 }};
 
 /// Structure storing the optimization pass code and its argument list.

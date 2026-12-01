@@ -1,5 +1,6 @@
 #include "CanonicalLoop.hpp"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace optimization {
 
@@ -225,6 +226,31 @@ llvm::SmallVector<CanonicalLoop> getInnermostCanonicalLoops(cir::FuncOp Func) {
       Loops.push_back(*Loop);
   });
   return Loops;
+}
+
+mlir::Block &getBodyStatements(cir::ForOp Loop) {
+  mlir::Block &Body = Loop.getBody().front();
+  if (!llvm::hasSingleElement(Body.without_terminator()))
+    return Body;
+  auto Scope = mlir::dyn_cast<cir::ScopeOp>(Body.front());
+  if (!Scope || Scope->getNumResults() != 0 ||
+      !Scope.getScopeRegion().hasOneBlock())
+    return Body;
+  mlir::Block &Inner = Scope.getScopeRegion().front();
+  return mlir::isa<cir::YieldOp>(Inner.getTerminator()) ? Inner : Body;
+}
+
+mlir::Value cloneValue(mlir::OpBuilder &Builder, mlir::Value Value,
+                       mlir::Block *Home, mlir::IRMapping &Mapping) {
+  mlir::Operation *Def = Value.getDefiningOp();
+  if (!Def || Def->getBlock() != Home)
+    return Value;
+  if (Mapping.contains(Value))
+    return Mapping.lookup(Value);
+  for (mlir::Value Operand : Def->getOperands())
+    cloneValue(Builder, Operand, Home, Mapping);
+  Builder.clone(*Def, Mapping);
+  return Mapping.lookup(Value);
 }
 
 } // namespace optimization

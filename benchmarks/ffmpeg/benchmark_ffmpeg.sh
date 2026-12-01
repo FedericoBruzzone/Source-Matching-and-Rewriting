@@ -21,6 +21,7 @@ set -euo pipefail
 #   NUM_RUNS    - Number of benchmark iterations per phase (default: 10)
 #   DURATION    - Synthetic test media duration in seconds (default: 6180 = 1h43m)
 #   MODEL_FILE  - Optional path to a local RNNoise model file (std.rnnn)
+#   INPUT_FILE  - Path to persistent benchmark input MP4 (default: <script_dir>/input_benchmark.mp4)
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -32,6 +33,8 @@ NUM_RUNS="${NUM_RUNS:-10}"
 DURATION="${DURATION:-6180}"
 USER_MODEL_FILE="${MODEL_FILE:-}"
 ROOT_DIR="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INPUT_FILE="${INPUT_FILE:-$SCRIPT_DIR/input_benchmark.mp4}"
 REPO_URL="https://github.com/ffmpeg/ffmpeg.git"
 
 # Ensure the SMR compiler wrapper is available in PATH
@@ -56,19 +59,25 @@ fi
 REAL_SMR_CC="$(command -v "$SMR_CC")"
 STD_CLANG="$(command -v clang)"
 PAT_INPUT="$(realpath "$PAT_INPUT")"
+if [[ "$INPUT_FILE" != /* ]]; then
+  INPUT_FILE="$ROOT_DIR/$INPUT_FILE"
+fi
+TMP_INPUT_FILE="${INPUT_FILE}.tmp.$$.mp4"
 
 # ------------------------------------------------------------------------------
 # 2. Isolated Workspace & Automatic Cleanup
 # ------------------------------------------------------------------------------
 TMP_DIR="$(mktemp -d)"
 CLONE_DIR="$TMP_DIR/ffmpeg"
-INPUT_FILE="$CLONE_DIR/input_benchmark.mp4"
 MODEL_FILE="$CLONE_DIR/std.rnnn"
 
-# Always remove temporary clone, logs, and generated media on exit (success or error)
+# Always remove temporary clone, logs, and any partial input file on exit
 cleanup() {
   local exit_code=$?
   cd "$ROOT_DIR" 2>/dev/null || true
+  if [ -n "${TMP_INPUT_FILE:-}" ] && [ -f "$TMP_INPUT_FILE" ]; then
+    rm -f "$TMP_INPUT_FILE"
+  fi
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
     echo ""
     echo ">>> Cleaning up cloned FFmpeg repository and temporary files..."
@@ -197,6 +206,7 @@ echo "Date          : $(LC_ALL=C date)"
 echo "SMR Compiler  : $REAL_SMR_CC (used for ALL compatible TUs in BOTH phases)"
 echo "Fallback CC   : $STD_CLANG (used only when ClangIR fails / NYI)"
 echo "Pattern File  : $PAT_FILE"
+echo "Input File    : $INPUT_FILE"
 echo "Input Duration: ${DURATION} s"
 echo "Runs / Phase  : $NUM_RUNS"
 echo "Workspace     : $CLONE_DIR"
@@ -469,21 +479,29 @@ extract_rtime() {
   }' "$1"
 }
 
-# Generates the synthetic MP4 input:
+# Reuses existing persistent MP4 input if present; otherwise generates it:
 # 1920x1080 @ 30fps MPEG-4 video + 44.1 kHz stereo 127 kbps AAC audio.
 generate_input() {
+  if [ -s "$INPUT_FILE" ]; then
+    echo ">>> Reusing existing input file: $INPUT_FILE"
+    return 0
+  fi
+
   local gen_out="$TMP_DIR/gen_input.log"
-  echo ">>> Generating input_benchmark.mp4 (testsrc 1920x1080@30 + sine 1000Hz AAC 44100Hz stereo 127k, ${DURATION}s)..."
+  mkdir -p "$(dirname "$INPUT_FILE")"
+  echo ">>> Generating $INPUT_FILE (testsrc 1920x1080@30 + sine 1000Hz AAC 44100Hz stereo 127k, ${DURATION}s)..."
   if ! ./ffmpeg -y -nostdin -hide_banner \
     -f lavfi -i "testsrc=size=1920x1080:rate=30:duration=${DURATION}" \
     -f lavfi -i "sine=frequency=1000:sample_rate=44100:duration=${DURATION}" \
     -c:v mpeg4 -q:v 6 \
     -c:a aac -ac 2 -ar 44100 -b:a 127k \
-    input_benchmark.mp4 >"$gen_out" 2>&1; then
-    echo "Error: failed to generate input_benchmark.mp4:" >&2
+    -f mp4 "$TMP_INPUT_FILE" >"$gen_out" 2>&1; then
+    echo "Error: failed to generate $INPUT_FILE:" >&2
     cat "$gen_out" >&2
     exit 1
   fi
+
+  mv -f "$TMP_INPUT_FILE" "$INPUT_FILE"
 }
 
 # Executes the 'arnndn' audio filter benchmark NUM_RUNS times (-vn discards
@@ -500,7 +518,7 @@ run_benchmark_phase() {
   for run in $(seq 1 "$NUM_RUNS"); do
     start_t=$(LC_ALL=C date +%s.%N)
     if ! ./ffmpeg -nostdin -hide_banner -benchmark \
-      -i input_benchmark.mp4 \
+      -i "$INPUT_FILE" \
       -vn -af arnndn=m=std.rnnn \
       -f null - >"$run_out" 2>&1; then
       echo "Error: FFmpeg 'arnndn' execution failed ($label, run $run/$NUM_RUNS):" >&2
@@ -538,7 +556,7 @@ run_benchmark_phase() {
 # 8. Main Benchmark Execution & Speedup Summary
 # ------------------------------------------------------------------------------
 
-# Generate the shared deterministic input file once using the initial build
+# Reuse existing persistent input file or generate it once using the initial build
 generate_input
 
 # Phase 1: Baseline run using smr-cc without any rewrite patterns
