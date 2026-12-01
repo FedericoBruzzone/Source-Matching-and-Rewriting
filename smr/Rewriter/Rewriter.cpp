@@ -149,6 +149,23 @@ int Rewriter::replace(Rewrite &Rewrite) {
   if (!Func)
     return 1;
 
+  // The match left an argument of the pattern unbound. The replacement would
+  // be cloned with no value for it.
+  if (Operands.size() != Func.getNumArguments())
+    return 1;
+
+  // Only the first operation with regions of the pattern is matched. Replacing
+  // it with the whole pattern body would leave the others in the input and run
+  // them twice.
+  auto PatternFunc = Rewrite.getPatternFunc();
+  if (!PatternFunc)
+    return 1;
+  unsigned Roots = 0;
+  for (mlir::Operation &Op : PatternFunc.getFunctionBody().front().without_terminator())
+    Roots += !Op.getRegions().empty();
+  if (Roots > 1)
+    return 1;
+
   // Verify every matched operand can be materialized outside Target before
   // mutating the module.
   for (mlir::Value Operand : Operands) {
