@@ -6,7 +6,10 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/raw_ostream.h"
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/SmallVector.h>
 #include <mlir/IR/Attributes.h>
@@ -109,6 +112,104 @@ bool isOnlyInitStoredParam(mlir::BlockArgument Arg) {
   return true;
 }
 
+bool isAlloca(mlir::Value Val) {
+  auto *Def = Val.getDefiningOp();
+  return Def && Def->getName().getStringRef() == "cir.alloca";
+}
+
+// A parameter's alloca: the function stores one of its arguments into it.
+bool isParamAlloca(mlir::Value Alloca) {
+  return llvm::any_of(Alloca.getUsers(), [](mlir::Operation *User) {
+    return User->getName().getStringRef() == "cir.store" &&
+           mlir::isa<mlir::BlockArgument>(User->getOperand(0));
+  });
+}
+
+// The local variables the root uses but the pattern declares outside it, such
+// as an accumulator or the induction variable.
+llvm::SetVector<mlir::Value> outerLocals(mlir::Operation *Root) {
+  llvm::SetVector<mlir::Value> Locals;
+  Root->walk([&](mlir::Operation *Op) {
+    for (mlir::Value Operand : Op->getOperands())
+      if (isAlloca(Operand) && !Root->isAncestor(Operand.getDefiningOp()) &&
+          !isParamAlloca(Operand))
+        Locals.insert(Operand);
+  });
+  return Locals;
+}
+
+// Walks the pattern root and the matched input operation together and binds
+// each alloca the root uses but does not define to the value the input uses at
+// the same place. Parts that differ, such as a bound written as `s->n` in the
+// input and `n` in the pattern, are skipped. Fails only when an alloca would
+// be bound to two different values.
+bool bindOuterAllocas(mlir::Operation *Pattern, mlir::Operation *Input,
+                      mlir::Operation *PatternRoot,
+                      llvm::DenseMap<mlir::Value, mlir::Value> &Bound) {
+  if (Pattern->getName() != Input->getName() ||
+      Pattern->getNumOperands() != Input->getNumOperands() ||
+      Pattern->getNumRegions() != Input->getNumRegions())
+    return true;
+
+  for (auto [P, I] : llvm::zip(Pattern->getOperands(), Input->getOperands())) {
+    if (!isAlloca(P) || PatternRoot->isAncestor(P.getDefiningOp()))
+      continue;
+    auto [It, Inserted] = Bound.try_emplace(P, I);
+    if (!Inserted && It->second != I)
+      return false;
+  }
+
+  for (auto [PR, IR] : llvm::zip(Pattern->getRegions(), Input->getRegions())) {
+    if (PR.getBlocks().size() != IR.getBlocks().size())
+      continue;
+    for (auto [PB, IB] : llvm::zip(PR.getBlocks(), IR.getBlocks())) {
+      if (PB.getOperations().size() != IB.getOperations().size())
+        continue;
+      for (auto [PO, IO] : llvm::zip(PB.getOperations(), IB.getOperations()))
+        if (!bindOuterAllocas(&PO, &IO, PatternRoot, Bound))
+          return false;
+    }
+  }
+  return true;
+}
+
+// Whether Var may be used once Target has run: a use after Target, or any use
+// outside it when Target sits in a loop and runs again.
+bool isReadAfter(mlir::Value Var, mlir::Operation *Target) {
+  bool InLoop = false;
+  for (auto *Op = Target->getParentOp(); Op; Op = Op->getParentOp()) {
+    auto Name = Op->getName().getStringRef();
+    InLoop |= Name == "cir.for" || Name == "cir.while" || Name == "cir.do";
+  }
+  mlir::Block *Block = Target->getBlock();
+  for (mlir::Operation *User : Var.getUsers()) {
+    if (Target->isAncestor(User))
+      continue;
+    mlir::Operation *InBlock = Block->findAncestorOpInBlock(*User);
+    if (!InBlock || InLoop || Target->isBeforeInBlock(InBlock))
+      return true;
+  }
+  return false;
+}
+
+// The allocas of a function body in order, grouped by name and type, so that
+// the n-th "sum" of the pattern is the n-th "sum" of its replacement.
+std::map<std::string, llvm::SmallVector<mlir::Value>>
+allocasByName(mlir::FunctionOpInterface Func) {
+  std::map<std::string, llvm::SmallVector<mlir::Value>> Allocas;
+  for (mlir::Operation &Op : Func.getFunctionBody().front()) {
+    if (Op.getName().getStringRef() != "cir.alloca")
+      continue;
+    std::string Key;
+    llvm::raw_string_ostream Stream(Key);
+    if (auto Name = Op.getAttrOfType<mlir::StringAttr>("name"))
+      Stream << Name.getValue();
+    Stream << ":" << Op.getResult(0).getType();
+    Allocas[Key].push_back(Op.getResult(0));
+  }
+  return Allocas;
+}
+
 } // namespace
 
 int Rewriter::injectDefinition(mlir::ModuleOp Input,
@@ -175,13 +276,57 @@ int Rewriter::replace(Rewrite &Rewrite) {
   if (!PatternFunc)
     return 1;
   unsigned Roots = 0;
+  mlir::Operation *PatternRoot = nullptr;
   for (mlir::Operation &Op :
-       PatternFunc.getFunctionBody().front().without_terminator())
-    Roots += !Op.getRegions().empty();
+       PatternFunc.getFunctionBody().front().without_terminator()) {
+    if (Op.getRegions().empty())
+      continue;
+    ++Roots;
+    PatternRoot = &Op;
+  }
   if (Roots > 1)
     return 1;
 
   bool isCIR = (Target->getName().getDialectNamespace() == "cir");
+
+  // The variables the root reads or writes but the pattern declares outside
+  // it (an accumulator, the induction variable) are the input's variables:
+  // the code before and after the target uses them. A replacement that kept
+  // its own copy would compute into it and the input would never see the
+  // result.
+  llvm::DenseMap<mlir::Value, mlir::Value> Locals;
+  auto Needed = isCIR && PatternRoot ? outerLocals(PatternRoot)
+                                     : llvm::SetVector<mlir::Value>();
+  if (!Needed.empty()) {
+    llvm::DenseMap<mlir::Value, mlir::Value> Bound;
+    if (!bindOuterAllocas(PatternRoot, Target, PatternRoot, Bound))
+      return 1;
+
+    auto PatternAllocas = allocasByName(PatternFunc);
+    auto ReplacementAllocas = allocasByName(Func);
+    for (auto &[Key, Values] : PatternAllocas) {
+      for (auto [Idx, PatternAlloca] : llvm::enumerate(Values)) {
+        if (!Needed.contains(PatternAlloca))
+          continue;
+        auto It = Bound.find(PatternAlloca);
+        if (It == Bound.end())
+          return 1;
+        auto &Candidates = ReplacementAllocas[Key];
+        // The replacement has no such variable (it dropped the loop, or an
+        // optimization promoted it). That is only wrong when the input reads
+        // the variable afterwards and would miss the result.
+        if (Idx >= Candidates.size()) {
+          if (isReadAfter(It->second, Target))
+            return 1;
+          continue;
+        }
+        auto *InputDef = It->second.getDefiningOp();
+        if (InputDef && Target->isAncestor(InputDef))
+          return 1;
+        Locals[Candidates[Idx]] = It->second;
+      }
+    }
+  }
 
   // Verify every bound operand can be materialized outside Target, and every
   // unbound operand is only used in dead-on-entry CIR init stores.
@@ -207,6 +352,11 @@ int Rewriter::replace(Rewrite &Rewrite) {
 
   // Keep pattern operations that will not be cloned (empty by default)
   llvm::SmallPtrSet<mlir::Operation *, 4> OpsToSkip;
+
+  for (auto [ReplacementAlloca, InputVar] : Locals) {
+    Mapper.map(ReplacementAlloca, InputVar);
+    OpsToSkip.insert(ReplacementAlloca.getDefiningOp());
+  }
 
   for (size_t i = 0; i < Operands.size(); ++i) {
     // Unbound scratch parameter (e.g., v0/v1 overwritten inside the loop):

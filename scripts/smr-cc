@@ -17,6 +17,12 @@
 #                pattern too: the control of an evaluation of the CIR path
 #                itself (fallbacks then use `clang -fclangir`)
 #   SMR_CC_LOG   file that gets one line per translation unit
+#   SMR_CC_CACHE where compiled .pat files are kept (default:
+#                $TMPDIR/smr-cc-cache)
+#   SMR_CC_ONLY  shell patterns, separated by spaces: only the sources that
+#                match one go through SMR, the others straight to clang.
+#                For a build where the hot code is known to be in a few
+#                files, so the others do not pay for SMR
 #   SMR_CC_CLANG the clang to use (default: clang)
 
 CLANG=${SMR_CC_CLANG:-clang}
@@ -72,13 +78,54 @@ fallback() {
 
 [ -n "$SMR_PATS" ] || [ -n "$SMR_CC_ALL" ] || skip
 
+if [ -n "$SMR_CC_ONLY" ]; then
+  selected=0
+  # The patterns are matched against the source, not against the files of
+  # the current directory.
+  set -f
+  for only in $SMR_CC_ONLY; do
+    # shellcheck disable=SC2254
+    case "$source" in $only) selected=1 ;; esac
+  done
+  set +f
+  [ "$selected" = 1 ] || skip
+fi
+
+# Compiling a .pat (its patterns, replacements and automata) costs more than
+# compiling most units, and it is the same work for every unit of a build. So
+# each .pat is compiled once into a .opat, kept in a cache under a key made of
+# its contents and of the smr binary, and every unit reads that. Parallel
+# builds write it through a temporary file and a rename, so none reads half
+# of it.
+cache=${SMR_CC_CACHE:-${TMPDIR:-/tmp}/smr-cc-cache}
+smr_id=$(stat -c '%Y %s' "$(command -v smr)" 2>/dev/null)
+pats=
+for pat in $SMR_PATS; do
+  if [ "${pat%.pat}" != "$pat" ]; then
+    key=$( { cat "$pat"; echo "$smr_id"; } | sha256sum | cut -c1-16)
+    opat=$cache/$key.opat
+    if [ ! -s "$opat" ]; then
+      mkdir -p "$cache"
+      tmp=$cache/$key.$$.opat
+      touch "$tmp"
+      if smr "$pat" --serialize="$tmp" > /dev/null 2>&1 && [ -s "$tmp" ]; then
+        mv "$tmp" "$opat"
+      else
+        rm -f "$tmp"
+      fi
+    fi
+    [ -s "$opat" ] && pat=$opat
+  fi
+  pats="$pats $pat"
+done
+
 # Dependency flags only matter for the preprocessing, the rest of the flags
 # only for the last step.
 "$CLANG" -E -P "${frontend[@]}" "$source" -o "$work/$name.c" 2> "$work/err" ||
   { cat "$work/err" >&2; exit 1; }
 
 # shellcheck disable=SC2086
-smr "$work/$name.c" $SMR_PATS -o "$work/$name.mlir" > "$work/smr.log" 2>&1 ||
+smr "$work/$name.c" $pats -o "$work/$name.mlir" > "$work/smr.log" 2>&1 ||
   fallback "smr failed"
 [ -s "$work/$name.mlir" ] || fallback "smr wrote nothing"
 [ -n "$SMR_CC_ALL" ] ||

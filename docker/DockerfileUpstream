@@ -47,6 +47,11 @@ RUN ln -sf ${LLVM_INST_DIR}/bin/flang-new ${LLVM_INST_DIR}/bin/flang
 
 RUN ln -s /usr/local/bin/lit "${LLVM_INST_DIR}/bin/llvm-lit"
 
+# Tools for benchmarks/measure.py, last so that adding one does not rebuild
+# LLVM.
+RUN apt-get update && apt-get install -y valgrind \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /root
 
 CMD ["/bin/bash"]

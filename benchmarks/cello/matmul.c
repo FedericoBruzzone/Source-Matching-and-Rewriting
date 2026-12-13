@@ -51,12 +51,15 @@ double **mm_mul(int n, double *const *a, double *const *b)
 }
 int main(int argc, char *argv[])
 {
-	int n = 300;
-	double **a, **b, **m;
+	int n = argc > 1 ? atoi(argv[1]) : 300;
+	double **a, **b, **m, sum = 0.0;
 	n = (n/2) * 2;
 	a = mm_gen(n); b = mm_gen(n);
 	m = mm_mul(n, a, b);
-	//fprintf(stderr, "%lf\n", m[n/2][n/2]);
+	for (int i = 0; i < n; ++i)
+		for (int j = 0; j < n; ++j)
+			sum += m[i][j];
+	printf("check_sum=%.17g\ncheck_mid=%.17g\n", sum, m[n/2][n/2]);
 	mm_destroy(n, a); mm_destroy(n, b); mm_destroy(n, m);
 	return 0;
 }

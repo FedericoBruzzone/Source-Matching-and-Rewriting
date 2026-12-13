@@ -42,6 +42,15 @@ public:
     return llvm::formatv(this->Command.c_str(), Filepath);
   };
 
+  /// At -O0, which the main command needs for the shape of the CIR, clang
+  /// marks every function no_inline. The CIR at -O1 tells which functions
+  /// really are (or should be hinted, or always inlined).
+  std::string getInlineCommand(std::string Filepath) override {
+    return llvm::formatv("clang -x c -S -O1 -ffp-contract=off -Xclang "
+                         "-emit-cir -o - {0}",
+                         Filepath);
+  };
+
   int getMemWriteIdx(std::string OpName) override {
     auto Result = Writes.find(OpName);
     if (Result == Writes.end())
