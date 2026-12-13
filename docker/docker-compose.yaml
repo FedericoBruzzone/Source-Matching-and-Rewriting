@@ -7,6 +7,11 @@ services:
       context: .
       dockerfile: DockerfileUpstream
     image: smr-dev-upstream
+    cap_add:
+      - PERFMON
+      - SYS_ADMIN
+    security_opt:
+      - seccomp:unconfined
     volumes:
       - ../:/root/smr
     entrypoint: tail -f /dev/null

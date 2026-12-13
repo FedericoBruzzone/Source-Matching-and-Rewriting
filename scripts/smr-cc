@@ -2,7 +2,7 @@
 # A C compiler that sends a translation unit through SMR when a pattern applies
 # to it:
 #
-#   clang -E  ->  smr (SMR_PATS)  ->  cir-translate  ->  clang -O3 -c
+#   clang -E  ->  smr (SMR_PATS)  ->  cir-translate  ->  clang -c
 #
 # Use it as CC (or CMAKE_C_COMPILER) to build a program with the patterns in
 # SMR_PATS applied. A unit where smr applies no rewrite and no global
@@ -24,9 +24,13 @@
 #                For a build where the hot code is known to be in a few
 #                files, so the others do not pay for SMR
 #   SMR_CC_CLANG the clang to use (default: clang)
+#   SMR_CC_FLAGS extra flags for the backend clang, after those of the
+#                command (default: none, so the -O level is the one of the
+#                build)
 
 CLANG=${SMR_CC_CLANG:-clang}
 LOG=${SMR_CC_LOG:-/dev/null}
+CC_FLAGS=${SMR_CC_FLAGS-}
 
 ORIGINAL=("$@")
 frontend=()   # flags the preprocessor needs
@@ -138,7 +142,8 @@ cir-translate --cir-to-llvmir "$work/$name.mlir" -o "$work/$name.cir.ll" 2> "$wo
 # backend rejects it. Without it clang uses the one of the target.
 sed '/^target datalayout/d' "$work/$name.cir.ll" > "$work/$name.ll"
 
-"$CLANG" -Wno-unused-command-line-argument "${backend[@]}" -c "$work/$name.ll" \
+# shellcheck disable=SC2086
+"$CLANG" -Wno-unused-command-line-argument "${backend[@]}" $CC_FLAGS -c "$work/$name.ll" \
   -o "$output" 2> "$work/err" || fallback "clang failed on the LLVM IR"
 
 rewrites=$(grep -c "Applying rewrite" "$work/smr.log")

@@ -6,58 +6,93 @@ set -euo pipefail
 #
 # Purpose:
 #   Automates building FFmpeg and benchmarking the RNNoise-based audio denoising
-#   filter ('arnndn') under two compilation configurations:
-#     1. WITHOUT_PAT: All ClangIR-compatible translation units compiled via
-#        'smr-cc' with pattern rewriting disabled (SMR_PATS="").
-#     2. WITH_PAT: All ClangIR-compatible translation units compiled via
-#        'smr-cc' with pattern matching and rewriting enabled (SMR_PATS=<pat>).
+#   filter ('arnndn') under two configurable compilation phases:
+#     1. WITHOUT_PAT (default): base clang with -O3 (outside smr-cc).
+#     2. WITH_PAT    (default): smr-cc without -O3 (OPTS="" and SMR_CC_FLAGS="").
+#   Reports compilation time, binary size, execution time, and memory usage
+#   differences (via perf).
 #
 # Usage:
 #   ./benchmark_ffmpeg.sh [path/to/pat.pat_or_directory]
 #
 # Optional Environment Variables:
-#   SMR_CC      - Compiler wrapper binary (default: smr-cc)
-#   PAT_FILE    - Fallback path to .pat file or directory (default: ./pat.pat)
-#   NUM_RUNS    - Number of benchmark iterations per phase (default: 10)
-#   DURATION    - Synthetic test media duration in seconds (default: 6180 = 1h43m)
-#   MODEL_FILE  - Optional path to a local RNNoise model file (std.rnnn)
-#   INPUT_FILE  - Path to persistent benchmark input MP4 (default: <script_dir>/input_benchmark.mp4)
+#   CC_WITHOUT_PAT            - Compiler for WITHOUT_PAT (default: clang)
+#   CC_WITH_PAT               - Compiler for WITH_PAT (default: $SMR_CC or smr-cc)
+#   FLAGS_WITHOUT_PAT         - Compiler flags for WITHOUT_PAT (default: -O3)
+#   FLAGS_WITH_PAT            - Compiler flags for WITH_PAT (default: -O3)
+#   SMR_CC_FLAGS_WITHOUT_PAT  - SMR_CC_FLAGS for WITHOUT_PAT (default: "")
+#   SMR_CC_FLAGS_WITH_PAT     - SMR_CC_FLAGS for WITH_PAT (default: "")
+#   STD_CLANG                 - Base clang for configure/fallbacks (default: clang)
+#   PAT_FILE                  - Fallback path to .pat file or directory (default: ./vectorize.pat)
+#   NUM_RUNS                  - Number of benchmark iterations per phase (default: 10)
+#   DURATION                  - Synthetic test media duration in seconds (default: 6180)
+#   MODEL_FILE                - Optional path to a local RNNoise model file (std.rnnn)
+#   INPUT_FILE                - Path to persistent benchmark input MP4
+#   PERF_EVENTS               - perf stat events for memory metrics
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
 # 1. Configuration & Prerequisite Validation
 # ------------------------------------------------------------------------------
-SMR_CC="${SMR_CC:-smr-cc}"
-PAT_INPUT="${1:-${PAT_FILE:-./pat.pat}}"
+CC_WITHOUT_PAT="${CC_WITHOUT_PAT:-clang}"
+CC_WITH_PAT="${CC_WITH_PAT:-${SMR_CC:-smr-cc}}"
+STD_CLANG="${STD_CLANG:-clang}"
+
+# Use ${VAR-default} (without colon) so explicitly empty values are preserved.
+FLAGS_WITHOUT_PAT="${FLAGS_WITHOUT_PAT--O3}"
+FLAGS_WITH_PAT="${FLAGS_WITH_PAT--O3}"
+SMR_CC_FLAGS_WITHOUT_PAT="${SMR_CC_FLAGS_WITHOUT_PAT-}"
+SMR_CC_FLAGS_WITH_PAT="${SMR_CC_FLAGS_WITH_PAT-}"
+
+PAT_INPUT="${1:-${PAT_FILE:-./vectorize.pat}}"
 NUM_RUNS="${NUM_RUNS:-10}"
 DURATION="${DURATION:-6180}"
 USER_MODEL_FILE="${MODEL_FILE:-}"
+PERF_EVENTS="${PERF_EVENTS:-page-faults,minor-faults,major-faults,cache-references,cache-misses}"
+
 ROOT_DIR="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INPUT_FILE="${INPUT_FILE:-$SCRIPT_DIR/input_benchmark.mp4}"
 REPO_URL="https://github.com/ffmpeg/ffmpeg.git"
 
-# Ensure the SMR compiler wrapper is available in PATH
-if ! command -v "$SMR_CC" >/dev/null 2>&1; then
-  echo "Error: compiler wrapper '$SMR_CC' not found in PATH." >&2
+resolve_cmd() {
+  local cmd="$1"
+  if [[ "$cmd" == */* ]]; then
+    realpath "$cmd"
+  else
+    command -v "$cmd"
+  fi
+}
+
+if ! command -v "$CC_WITHOUT_PAT" >/dev/null 2>&1; then
+  echo "Error: WITHOUT_PAT compiler '$CC_WITHOUT_PAT' not found." >&2
   exit 1
 fi
 
-# Ensure standard Clang is available for initial builds and ClangIR fallbacks
-if ! command -v clang >/dev/null 2>&1; then
-  echo "Error: standard compiler 'clang' not found in PATH." >&2
+if ! command -v "$CC_WITH_PAT" >/dev/null 2>&1; then
+  echo "Error: WITH_PAT compiler '$CC_WITH_PAT' not found." >&2
   exit 1
 fi
 
-# Ensure the provided pattern file or directory exists
+if ! command -v "$STD_CLANG" >/dev/null 2>&1; then
+  echo "Error: standard compiler '$STD_CLANG' not found in PATH." >&2
+  exit 1
+fi
+
+if ! command -v perf >/dev/null 2>&1; then
+  echo "Error: 'perf' not found in PATH." >&2
+  exit 1
+fi
+
 if [ ! -e "$PAT_INPUT" ]; then
   echo "Error: pattern path not found at '$PAT_INPUT'." >&2
   exit 1
 fi
 
 # Resolve absolute paths before changing directories
-REAL_SMR_CC="$(command -v "$SMR_CC")"
-STD_CLANG="$(command -v clang)"
+CC_WITHOUT_PAT="$(resolve_cmd "$CC_WITHOUT_PAT")"
+CC_WITH_PAT="$(resolve_cmd "$CC_WITH_PAT")"
+STD_CLANG="$(resolve_cmd "$STD_CLANG")"
 PAT_INPUT="$(realpath "$PAT_INPUT")"
 if [[ "$INPUT_FILE" != /* ]]; then
   INPUT_FILE="$ROOT_DIR/$INPUT_FILE"
@@ -71,7 +106,6 @@ TMP_DIR="$(mktemp -d)"
 CLONE_DIR="$TMP_DIR/ffmpeg"
 MODEL_FILE="$CLONE_DIR/std.rnnn"
 
-# Always remove temporary clone, logs, and any partial input file on exit
 cleanup() {
   local exit_code=$?
   cd "$ROOT_DIR" 2>/dev/null || true
@@ -88,11 +122,9 @@ cleanup() {
 trap cleanup EXIT
 
 # ------------------------------------------------------------------------------
-# 3. Helper Functions (Patterns, RNNoise Model, and BLAS Detection)
+# 3. Helper Functions (Patterns, RNNoise Model, BLAS, perf & Formatting)
 # ------------------------------------------------------------------------------
 
-# Resolves the pattern input: returns the file directly if a single .pat file is
-# given, or concatenates all *.pat files recursively if a directory is given.
 resolve_pat_file() {
   local target="$1"
   local out_pat="$TMP_DIR/combined_patterns.pat"
@@ -128,9 +160,6 @@ resolve_pat_file() {
   exit 1
 }
 
-# Obtains a valid RNNoise weight file ('std.rnnn') required by FFmpeg's arnndn
-# filter: uses a local user file if provided, downloads from upstream GitHub
-# repositories, or generates deterministic synthetic weights if offline.
 prepare_rnnn_model() {
   if [ -n "$USER_MODEL_FILE" ] && [ -f "$USER_MODEL_FILE" ]; then
     cp "$USER_MODEL_FILE" "$MODEL_FILE"
@@ -167,8 +196,6 @@ prepare_rnnn_model() {
   }' > "$MODEL_FILE"
 }
 
-# Probes linker flags for OpenBLAS / CBLAS / BLAS so rewritten BLAS calls
-# (e.g., cblas_sdot) resolve cleanly during FFmpeg linking.
 detect_blas_libs() {
   local probe_c="$TMP_DIR/blas_probe.c"
   local probe_bin="$TMP_DIR/blas_probe"
@@ -183,8 +210,6 @@ detect_blas_libs() {
   echo ""
 }
 
-# Appends common OpenBLAS/local header directories to CPATH so smr-cc can
-# locate <cblas.h> without modifying FFmpeg's build flags.
 setup_cpath() {
   local extra=""
   local d
@@ -198,18 +223,72 @@ setup_cpath() {
   fi
 }
 
+extract_perf_event() {
+  local file="$1"
+  local target="$2"
+  LC_ALL=C awk -F',' -v target="$target" '
+    {
+      val = $1
+      ev = $3
+      gsub(/^[ \t]+|[ \t]+$/, "", val)
+      gsub(/^[ \t]+|[ \t]+$/, "", ev)
+      sub(/:.*$/, "", ev)
+      sub(/^[^\/]+\//, "", ev)
+      sub(/\/$/, "", ev)
+      if (ev == target && val ~ /^[0-9]+(\.[0-9]+)?$/) {
+        sum += val
+        found = 1
+      }
+    }
+    END {
+      if (found) printf "%.0f", sum
+      else print "N/A"
+    }
+  ' "$file"
+}
+
+format_diff() {
+  # Args: base opt unit decimals
+  LC_ALL=C awk -v base="$1" -v opt="$2" -v unit="$3" -v dec="${4:-2}" 'BEGIN {
+    if (base == "N/A" || opt == "N/A" || base == "" || opt == "") {
+      print "N/A"
+      exit
+    }
+    diff = opt - base
+    fmt = "%+." dec "f %s"
+    if (base != 0) {
+      pct = (diff / base) * 100.0
+      printf fmt " (%+.2f%%)", diff, unit, pct
+    } else {
+      printf fmt " (N/A%%)", diff, unit
+    }
+  }'
+}
+
+format_bytes() {
+  LC_ALL=C awk -v b="$1" 'BEGIN {
+    printf "%d bytes (%.2f KiB)", b, b / 1024.0
+  }'
+}
+
 PAT_FILE="$(resolve_pat_file "$PAT_INPUT")"
 setup_cpath
 
 echo "=== Starting FFmpeg 'arnndn' Filter Benchmark ==="
-echo "Date          : $(LC_ALL=C date)"
-echo "SMR Compiler  : $REAL_SMR_CC (used for ALL compatible TUs in BOTH phases)"
-echo "Fallback CC   : $STD_CLANG (used only when ClangIR fails / NYI)"
-echo "Pattern File  : $PAT_FILE"
-echo "Input File    : $INPUT_FILE"
-echo "Input Duration: ${DURATION} s"
-echo "Runs / Phase  : $NUM_RUNS"
-echo "Workspace     : $CLONE_DIR"
+echo "Date                     : $(LC_ALL=C date)"
+echo "WITHOUT_PAT CC           : $CC_WITHOUT_PAT"
+echo "WITHOUT_PAT FLAGS        : ${FLAGS_WITHOUT_PAT:-<none>}"
+echo "WITHOUT_PAT SMR_CC_FLAGS : ${SMR_CC_FLAGS_WITHOUT_PAT:-<none>}"
+echo "WITH_PAT CC              : $CC_WITH_PAT"
+echo "WITH_PAT FLAGS           : ${FLAGS_WITH_PAT:-<none>}"
+echo "WITH_PAT SMR_CC_FLAGS    : ${SMR_CC_FLAGS_WITH_PAT:-<none>}"
+echo "Fallback CC              : $STD_CLANG"
+echo "Pattern File             : $PAT_FILE"
+echo "Input File               : $INPUT_FILE"
+echo "Input Duration           : ${DURATION} s"
+echo "Runs / Phase             : $NUM_RUNS"
+echo "Perf Events              : $PERF_EVENTS"
+echo "Workspace                : $CLONE_DIR"
 echo ""
 
 EXTRA_BLAS_LIBS="$(detect_blas_libs)"
@@ -228,11 +307,6 @@ if [ -n "$EXTRA_BLAS_LIBS" ]; then
   EXTRA_CFG_FLAGS+=(--extra-libs="$EXTRA_BLAS_LIBS")
 fi
 
-# Configure a minimal FFmpeg build enabling only the components required to:
-#   (a) generate the synthetic test video/audio (testsrc, sine, scale, mpeg4, aac)
-#   (b) execute the target audio denoising filter (arnndn, aresample, aformat)
-# Assembly optimizations (--disable-x86asm, --disable-inline-asm) are disabled so
-# that C loops remain exposed for source-level pattern matching by SMR.
 echo ">>> Configuring FFmpeg..."
 CFG_OUT="$TMP_DIR/configure.log"
 if ! ./configure \
@@ -260,12 +334,9 @@ if ! ./configure \
 fi
 
 # ------------------------------------------------------------------------------
-# 5. Initial Baseline Build with Standard Clang
+# 5. Initial Baseline Build (Generates Headers & Input Media Generator)
 # ------------------------------------------------------------------------------
-# Produces a working 'ffmpeg' binary to generate the deterministic benchmark
-# media and populates baseline .o files for any translation units that ClangIR
-# does not yet support.
-echo ">>> Building initial FFmpeg with standard clang (fallback objects & media generator)..."
+echo ">>> Building initial FFmpeg with standard clang (generated headers & media generator)..."
 BASE_BUILD_OUT="$TMP_DIR/build_base.log"
 if ! make -j"$(nproc)" >"$BASE_BUILD_OUT" 2>&1; then
   echo "Error: initial FFmpeg build failed:" >&2
@@ -274,18 +345,26 @@ if ! make -j"$(nproc)" >"$BASE_BUILD_OUT" 2>&1; then
 fi
 
 # ------------------------------------------------------------------------------
-# 6. Parallel Selective Compilation with smr-cc (With Fallback to Standard Clang)
+# 6. Parallel Compilation Phase Driver (Base Clang or smr-cc)
 # ------------------------------------------------------------------------------
 # Extracts all C compilation commands from FFmpeg's Makefile via a dry-run,
-# compiles every compatible translation unit in parallel using smr-cc (both
-# rewritten and non-rewritten units), falls back to standard clang when ClangIR
-# encounters unimplemented features (NYI), and relinks the final binary.
-compile_all_possible_with_smr() {
+# strips FFmpeg's default -O* flags so per-phase FLAGS_* control optimization
+# cleanly, rebuilds all C translation units in parallel, relinks ./ffmpeg, and
+# records total compilation time and binary size.
+compile_phase() {
   local label="$1"
-  local pat_path="$2"
-  local work_dir="$TMP_DIR/smr_jobs_${label}"
+  local cc="$2"
+  local phase_flags="$3"
+  local smr_cc_flags="$4"
+  local pat_path="$5"
+  local work_dir="$TMP_DIR/build_jobs_${label}"
   local dry_run_log="$TMP_DIR/make_dry_run_${label}.log"
   local worker_sh="$work_dir/run_one.sh"
+
+  local use_smr_mode=0
+  if [[ "$(basename "$cc")" == *smr* ]] || [ -n "$pat_path" ]; then
+    use_smr_mode=1
+  fi
 
   rm -rf "$work_dir"
   mkdir -p "$work_dir"
@@ -293,8 +372,8 @@ compile_all_possible_with_smr() {
   # Query Makefile for exact compiler invocations without executing them
   make -B -n V=1 >"$dry_run_log" 2>&1
 
-  # Parse 'obj_rel|src_rel|flags' tuples from compiler commands, filtering out
-  # dependency-generation flags (-MMD/-MF/...) and auxiliary build/test directories.
+  # Parse 'obj_rel|src_rel|flags' tuples, stripping dependency flags (-MMD/-MF)
+  # and hardcoded optimization flags (-O*) so phase_flags controls optimization.
   LC_ALL=C awk '
     / -c / && / -o / {
       n = split($0, tok, /[[:space:]]+/)
@@ -315,6 +394,8 @@ compile_all_possible_with_smr() {
         } else if ((t == "-MF" || t == "-MT" || t == "-MQ") && i < n) {
           i++
           continue
+        } else if (t ~ /^-O([0-3sSzg]|fast)?$/) {
+          continue
         } else if (t ~ /\.c$/ && t !~ /^-/) {
           src = t
         } else if (i > 1 && t != "&&" && t != ";") {
@@ -329,7 +410,15 @@ compile_all_possible_with_smr() {
 
   local total_targets
   total_targets=$(wc -l < "$work_dir/targets.txt" | tr -d ' ')
-  echo ">>> Compiling all compatible C translation units ($total_targets total) via smr-cc ($label)..."
+  echo ">>> Compiling $total_targets C translation units ($label)..."
+  echo "    CC=$cc | FLAGS='${phase_flags}' | SMR_CC_FLAGS='${smr_cc_flags}' | SMR_PATS='${pat_path}'"
+
+  # Clean prior objects, archives, and linked binaries before timing the build
+  local obj_rel
+  while IFS='|' read -r obj_rel _ _; do
+    rm -f "$obj_rel"
+  done < "$work_dir/targets.txt"
+  rm -f ./ffmpeg ./ffmpeg_g lib*/*.a
 
   # Worker script executed per C translation unit
   cat > "$worker_sh" <<'EOF'
@@ -338,9 +427,12 @@ set -u
 idx="$1"
 line="$2"
 work_dir="$3"
-pat_path="$4"
-real_smr_cc="$5"
-std_clang="$6"
+cc="$4"
+phase_flags_str="$5"
+smr_cc_flags="$6"
+pat_path="$7"
+std_clang="$8"
+use_smr_mode="$9"
 
 IFS='|' read -r obj_rel src_rel flags_tsv <<< "$line"
 flags=()
@@ -348,12 +440,34 @@ if [ -n "$flags_tsv" ]; then
   IFS=$'\t' read -r -a flags <<< "$flags_tsv"
 fi
 
+phase_flags=()
+if [ -n "$phase_flags_str" ]; then
+  read -r -a phase_flags <<< "$phase_flags_str"
+fi
+
+job_err="$work_dir/err_${idx}.log"
+
+# Direct base-compiler mode (outside smr-cc)
+if [ "$use_smr_mode" -eq 0 ]; then
+  if "$cc" "${flags[@]}" "${phase_flags[@]}" -c "$src_rel" -o "$obj_rel" >"$job_err" 2>&1 && [ -s "$obj_rel" ]; then
+    touch "$obj_rel"
+    printf 'DIRECT_OK|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
+  else
+    printf 'COMPILE_FAIL|%s|%s\n' "$src_rel" "$job_err" > "$work_dir/status_${idx}.txt"
+  fi
+  exit 0
+fi
+
 # Explicitly compile format-negotiation files with standard clang to avoid a
-# known ClangIR -O3 codegen bug that triggers 'Duplicated pixel format' at runtime.
+# known ClangIR codegen bug that triggers 'Duplicated pixel format' at runtime.
 case "$src_rel" in
   *libavfilter/formats.c|*libavfilter/vf_format.c)
-    "$std_clang" "${flags[@]}" -c "$src_rel" -o "$obj_rel" >/dev/null 2>&1
-    printf 'FALLBACK_CLANG|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
+    if "$std_clang" "${flags[@]}" "${phase_flags[@]}" -c "$src_rel" -o "$obj_rel" >"$job_err" 2>&1 && [ -s "$obj_rel" ]; then
+      touch "$obj_rel"
+      printf 'FALLBACK_CLANG|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
+    else
+      printf 'COMPILE_FAIL|%s|%s\n' "$src_rel" "$job_err" > "$work_dir/status_${idx}.txt"
+    fi
     exit 0
     ;;
 esac
@@ -362,21 +476,15 @@ tmp_obj="$work_dir/obj_${idx}.o"
 job_log="$work_dir/job_${idx}.log"
 : > "$job_log"
 
-# Attempt compilation via smr-cc:
-#   -fno-builtin               : prevents builtin lowering unsupported by ClangIR
-#   -Wframe-larger-than=...    : suppresses stack frame warnings from CIR lowering
-#   -fno-omit-frame-pointer    : ensures valid frame pointer generation in CIR
-#   -Dcold=                    : neutralizes __attribute__((cold)) for ClangIR
+# Attempt compilation via smr-cc
 if SMR_PATS="$pat_path" \
+   SMR_CC_FLAGS="$smr_cc_flags" \
    SMR_CC_LOG="$job_log" \
    CCC_OVERRIDE_OPTIONS="+-fno-builtin +-Wframe-larger-than=4294967295 +-fno-omit-frame-pointer" \
-   "$real_smr_cc" -Dcold= "${flags[@]}" -c "$src_rel" -o "$tmp_obj" >/dev/null 2>&1 && [ -s "$tmp_obj" ]; then
-  # Install the smr-cc generated .o for EVERY successfully compiled unit
-  # (both rewritten and non-rewritten) and update its timestamp for 'make'.
+   "$cc" -Dcold= "${flags[@]}" "${phase_flags[@]}" -c "$src_rel" -o "$tmp_obj" >/dev/null 2>&1 && [ -s "$tmp_obj" ]; then
   cp "$tmp_obj" "$obj_rel"
   touch "$obj_rel"
 
-  # Extract the number of applied pattern rewrites from smr-cc's status log
   rw=$(LC_ALL=C awk '/^OK / {
     for (i = 1; i <= NF; i++) {
       if ($i ~ /^rewrites=/) {
@@ -390,82 +498,121 @@ if SMR_PATS="$pat_path" \
   one_line_log=$(tr '\n' ' ' < "$job_log" | sed 's/[[:space:]]*$//')
   if [ "${rw:-0}" -gt 0 ]; then
     printf 'SMR_REWRITTEN|%s|%s|%s|%s\n' "$src_rel" "$obj_rel" "$rw" "$one_line_log" > "$work_dir/status_${idx}.txt"
+  elif grep -q '^SKIP ' "$job_log"; then
+    printf 'SMR_SKIP|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
   else
     printf 'SMR_OK|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
   fi
 else
   # Fall back to standard clang if smr-cc/ClangIR fails on this translation unit
-  "$std_clang" "${flags[@]}" -c "$src_rel" -o "$obj_rel" >/dev/null 2>&1
-  printf 'FALLBACK_CLANG|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
+  if "$std_clang" "${flags[@]}" "${phase_flags[@]}" -c "$src_rel" -o "$obj_rel" >"$job_err" 2>&1 && [ -s "$obj_rel" ]; then
+    touch "$obj_rel"
+    printf 'FALLBACK_CLANG|%s\n' "$src_rel" > "$work_dir/status_${idx}.txt"
+  else
+    printf 'COMPILE_FAIL|%s|%s\n' "$src_rel" "$job_err" > "$work_dir/status_${idx}.txt"
+  fi
 fi
 EOF
   chmod +x "$worker_sh"
+
+  local build_start build_end build_time bin_size
+  build_start=$(LC_ALL=C date +%s.%N)
 
   # Dispatch compilation jobs across all available CPU cores
   local jobs
   jobs="$(nproc)"
   local idx=0
+  local line
   while IFS= read -r line; do
     idx=$((idx + 1))
-    "$worker_sh" "$idx" "$line" "$work_dir" "$pat_path" "$REAL_SMR_CC" "$STD_CLANG" &
+    "$worker_sh" "$idx" "$line" "$work_dir" "$cc" "$phase_flags" "$smr_cc_flags" "$pat_path" "$STD_CLANG" "$use_smr_mode" &
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do
       wait -n 2>/dev/null || wait
     done
   done < "$work_dir/targets.txt"
   wait
 
-  # Aggregate compilation statistics and report rewritten files
+  # Aggregate compilation statistics and check for hard compilation failures
+  local direct_ok=0
   local smr_ok=0
+  local smr_skip=0
   local smr_rw=0
   local fb_clang=0
   local total_rw=0
-  local st_file kind src_rel obj_rel rw_cnt log_line
+  local compile_fail=0
+  local st_file kind src_rel col3 rw_cnt log_line
 
-  if [ -n "$pat_path" ]; then
+  if [ "$use_smr_mode" -eq 1 ] && [ -n "$pat_path" ]; then
     echo "    Files with SMR pattern rewrites:"
   fi
 
   for st_file in "$work_dir"/status_*.txt; do
     [ -f "$st_file" ] || continue
-    IFS='|' read -r kind src_rel obj_rel rw_cnt log_line < "$st_file"
+    IFS='|' read -r kind src_rel col3 rw_cnt log_line < "$st_file"
     case "$kind" in
+      DIRECT_OK)
+        direct_ok=$((direct_ok + 1))
+        ;;
       SMR_REWRITTEN)
         smr_rw=$((smr_rw + 1))
         total_rw=$((total_rw + rw_cnt))
         if [ -n "$pat_path" ]; then
-          echo "      - $src_rel -> $obj_rel (rewrites=$rw_cnt) [$log_line]"
+          echo "      - $src_rel -> $col3 (rewrites=$rw_cnt) [$log_line]"
         fi
         ;;
       SMR_OK)
         smr_ok=$((smr_ok + 1))
         ;;
+      SMR_SKIP)
+        smr_skip=$((smr_skip + 1))
+        ;;
       FALLBACK_CLANG)
         fb_clang=$((fb_clang + 1))
+        ;;
+      COMPILE_FAIL)
+        compile_fail=$((compile_fail + 1))
+        echo "Error: compilation failed for $src_rel ($label):" >&2
+        [ -f "$col3" ] && cat "$col3" >&2
         ;;
     esac
   done
 
-  if [ -n "$pat_path" ] && [ "$smr_rw" -eq 0 ]; then
-    echo "      (none)"
+  if [ "$compile_fail" -gt 0 ]; then
+    echo "Error: $compile_fail translation unit(s) failed to compile in $label." >&2
+    exit 1
   fi
 
-  local total_smr=$((smr_rw + smr_ok))
-  echo "    Summary ($label): $total_smr/$total_targets TUs compiled and linked via smr-cc ($smr_rw with rewrites [$total_rw total], $smr_ok without rewrites); $fb_clang TUs via clang fallback"
-
-  # Relink the FFmpeg executable using the newly installed object files
+  # Relink the FFmpeg executable using the newly compiled object files
   local link_out="$TMP_DIR/relink_${label}.log"
   if ! make -j"$jobs" >"$link_out" 2>&1; then
     echo "Error: FFmpeg relink for $label failed:" >&2
     cat "$link_out" >&2
     exit 1
   fi
+
+  build_end=$(LC_ALL=C date +%s.%N)
+  build_time=$(LC_ALL=C awk -v s="$build_start" -v e="$build_end" 'BEGIN { printf "%.6f", e - s }')
+  bin_size=$(stat -c%s ./ffmpeg)
+
+  if [ "$use_smr_mode" -eq 1 ]; then
+    if [ -n "$pat_path" ] && [ "$smr_rw" -eq 0 ]; then
+      echo "      (none)"
+    fi
+    echo "    Summary ($label): $smr_rw rewritten [$total_rw total], $smr_ok SMR-OK, $smr_skip skipped, $fb_clang clang fallback (out of $total_targets TUs)"
+  else
+    echo "    Summary ($label): $direct_ok/$total_targets TUs compiled directly via $cc"
+  fi
+  echo "    Compilation time : ${build_time} s"
+  echo "    Binary size      : $(format_bytes "$bin_size")"
+
+  eval "BUILD_TIME_${label}='$build_time'"
+  eval "BIN_SIZE_${label}='$bin_size'"
 }
 
 # ------------------------------------------------------------------------------
 # 7. Benchmark Media Generation & Execution Helpers
 # ------------------------------------------------------------------------------
 
-# Parses FFmpeg's internal '-benchmark' real-time metric (rtime=X.XXXs)
 extract_rtime() {
   LC_ALL=C awk '/bench:.*rtime=/ {
     for (i = 1; i <= NF; i++) {
@@ -479,8 +626,6 @@ extract_rtime() {
   }' "$1"
 }
 
-# Reuses existing persistent MP4 input if present; otherwise generates it:
-# 1920x1080 @ 30fps MPEG-4 video + 44.1 kHz stereo 127 kbps AAC audio.
 generate_input() {
   if [ -s "$INPUT_FILE" ]; then
     echo ">>> Reusing existing input file: $INPUT_FILE"
@@ -504,25 +649,35 @@ generate_input() {
   mv -f "$TMP_INPUT_FILE" "$INPUT_FILE"
 }
 
-# Executes the 'arnndn' audio filter benchmark NUM_RUNS times (-vn discards
-# video decoding/filtering overhead) and computes average rtime and wall-clock time.
 run_benchmark_phase() {
   local label="$1"
   local run_out="$TMP_DIR/run_${label}.log"
+  local perf_out="$TMP_DIR/perf_${label}.csv"
 
-  echo ">>> Running 'arnndn' filter benchmark $NUM_RUNS times ($label)..."
+  echo ">>> Running 'arnndn' filter benchmark $NUM_RUNS times with perf ($label)..."
   local sum_rtime="0"
   local sum_wall="0"
-  local run start_t end_t wall_t rtime_t avg_rtime avg_wall
+  local sum_pf="0" cnt_pf=0
+  local sum_minf="0" cnt_minf=0
+  local sum_majf="0" cnt_majf=0
+  local sum_cref="0" cnt_cref=0
+  local sum_cmiss="0" cnt_cmiss=0
+  local run start_t end_t wall_t rtime_t pf minf majf cref cmiss
+  local avg_rtime avg_wall avg_pf avg_minf avg_majf avg_cref avg_cmiss
 
   for run in $(seq 1 "$NUM_RUNS"); do
     start_t=$(LC_ALL=C date +%s.%N)
-    if ! ./ffmpeg -nostdin -hide_banner -benchmark \
+    if ! LC_ALL=C perf stat -x, -o "$perf_out" -e "$PERF_EVENTS" -- \
+      ./ffmpeg -nostdin -hide_banner -benchmark \
       -i "$INPUT_FILE" \
       -vn -af arnndn=m=std.rnnn \
       -f null - >"$run_out" 2>&1; then
-      echo "Error: FFmpeg 'arnndn' execution failed ($label, run $run/$NUM_RUNS):" >&2
+      echo "Error: FFmpeg 'arnndn' execution (or perf) failed ($label, run $run/$NUM_RUNS):" >&2
       cat "$run_out" >&2
+      if [ -s "$perf_out" ]; then
+        echo "--- perf output ---" >&2
+        cat "$perf_out" >&2
+      fi
       exit 1
     fi
     end_t=$(LC_ALL=C date +%s.%N)
@@ -536,46 +691,82 @@ run_benchmark_phase() {
       exit 1
     fi
 
-    echo "    Run ${run}/${NUM_RUNS}: rtime=${rtime_t} s, wall-clock=${wall_t} s"
+    pf=$(extract_perf_event "$perf_out" "page-faults")
+    minf=$(extract_perf_event "$perf_out" "minor-faults")
+    majf=$(extract_perf_event "$perf_out" "major-faults")
+    cref=$(extract_perf_event "$perf_out" "cache-references")
+    cmiss=$(extract_perf_event "$perf_out" "cache-misses")
+
+    echo "    Run ${run}/${NUM_RUNS}: rtime=${rtime_t} s, wall-clock=${wall_t} s, page-faults=${pf}, cache-misses=${cmiss}"
 
     sum_rtime=$(LC_ALL=C awk -v a="$sum_rtime" -v b="$rtime_t" 'BEGIN { printf "%.9f", a + b }')
     sum_wall=$(LC_ALL=C awk -v a="$sum_wall" -v b="$wall_t" 'BEGIN { printf "%.9f", a + b }')
+
+    if [ "$pf" != "N/A" ]; then
+      sum_pf=$(LC_ALL=C awk -v a="$sum_pf" -v b="$pf" 'BEGIN { printf "%.0f", a + b }')
+      cnt_pf=$((cnt_pf + 1))
+    fi
+    if [ "$minf" != "N/A" ]; then
+      sum_minf=$(LC_ALL=C awk -v a="$sum_minf" -v b="$minf" 'BEGIN { printf "%.0f", a + b }')
+      cnt_minf=$((cnt_minf + 1))
+    fi
+    if [ "$majf" != "N/A" ]; then
+      sum_majf=$(LC_ALL=C awk -v a="$sum_majf" -v b="$majf" 'BEGIN { printf "%.0f", a + b }')
+      cnt_majf=$((cnt_majf + 1))
+    fi
+    if [ "$cref" != "N/A" ]; then
+      sum_cref=$(LC_ALL=C awk -v a="$sum_cref" -v b="$cref" 'BEGIN { printf "%.0f", a + b }')
+      cnt_cref=$((cnt_cref + 1))
+    fi
+    if [ "$cmiss" != "N/A" ]; then
+      sum_cmiss=$(LC_ALL=C awk -v a="$sum_cmiss" -v b="$cmiss" 'BEGIN { printf "%.0f", a + b }')
+      cnt_cmiss=$((cnt_cmiss + 1))
+    fi
   done
 
   avg_rtime=$(LC_ALL=C awk -v s="$sum_rtime" -v n="$NUM_RUNS" 'BEGIN { printf "%.6f", s / n }')
   avg_wall=$(LC_ALL=C awk -v s="$sum_wall" -v n="$NUM_RUNS" 'BEGIN { printf "%.6f", s / n }')
+  avg_pf=$([ "$cnt_pf" -gt 0 ] && LC_ALL=C awk -v s="$sum_pf" -v n="$cnt_pf" 'BEGIN { printf "%.1f", s / n }' || echo "N/A")
+  avg_minf=$([ "$cnt_minf" -gt 0 ] && LC_ALL=C awk -v s="$sum_minf" -v n="$cnt_minf" 'BEGIN { printf "%.1f", s / n }' || echo "N/A")
+  avg_majf=$([ "$cnt_majf" -gt 0 ] && LC_ALL=C awk -v s="$sum_majf" -v n="$cnt_majf" 'BEGIN { printf "%.1f", s / n }' || echo "N/A")
+  avg_cref=$([ "$cnt_cref" -gt 0 ] && LC_ALL=C awk -v s="$sum_cref" -v n="$cnt_cref" 'BEGIN { printf "%.1f", s / n }' || echo "N/A")
+  avg_cmiss=$([ "$cnt_cmiss" -gt 0 ] && LC_ALL=C awk -v s="$sum_cmiss" -v n="$cnt_cmiss" 'BEGIN { printf "%.1f", s / n }' || echo "N/A")
 
-  echo "    Average (${NUM_RUNS} runs): rtime=${avg_rtime} s, wall-clock=${avg_wall} s"
+  echo "    Average (${NUM_RUNS} runs): rtime=${avg_rtime} s, wall-clock=${avg_wall} s, page-faults=${avg_pf}, cache-misses=${avg_cmiss}"
 
-  # Store phase averages dynamically in AVG_WALL_<label> and AVG_RTIME_<label>
   eval "AVG_WALL_${label}='$avg_wall'"
   eval "AVG_RTIME_${label}='$avg_rtime'"
+  eval "AVG_PF_${label}='$avg_pf'"
+  eval "AVG_MINF_${label}='$avg_minf'"
+  eval "AVG_MAJF_${label}='$avg_majf'"
+  eval "AVG_CREF_${label}='$avg_cref'"
+  eval "AVG_CMISS_${label}='$avg_cmiss'"
 }
 
 # ------------------------------------------------------------------------------
-# 8. Main Benchmark Execution & Speedup Summary
+# 8. Main Benchmark Execution & Results Summary
 # ------------------------------------------------------------------------------
 
 # Reuse existing persistent input file or generate it once using the initial build
 generate_input
 
-# Phase 1: Baseline run using smr-cc without any rewrite patterns
+# Phase 1: Baseline run (default: base clang with -O3, outside smr-cc)
 echo ""
 echo "=========================================="
-echo ">>> Phase 1: WITHOUT_PAT (all compatible TUs via smr-cc, SMR_PATS='')"
+echo ">>> Phase 1: WITHOUT_PAT"
 echo "=========================================="
-compile_all_possible_with_smr "WITHOUT_PAT" ""
+compile_phase "WITHOUT_PAT" "$CC_WITHOUT_PAT" "$FLAGS_WITHOUT_PAT" "$SMR_CC_FLAGS_WITHOUT_PAT" ""
 run_benchmark_phase "WITHOUT_PAT"
 
-# Phase 2: Optimized run using smr-cc with the target .pat pattern rules
+# Phase 2: Pattern run (default: smr-cc without -O3)
 echo ""
 echo "=========================================="
-echo ">>> Phase 2: WITH_PAT (all compatible TUs via smr-cc, SMR_PATS='$PAT_FILE')"
+echo ">>> Phase 2: WITH_PAT"
 echo "=========================================="
-compile_all_possible_with_smr "WITH_PAT" "$PAT_FILE"
+compile_phase "WITH_PAT" "$CC_WITH_PAT" "$FLAGS_WITH_PAT" "$SMR_CC_FLAGS_WITH_PAT" "$PAT_FILE"
 run_benchmark_phase "WITH_PAT"
 
-# Compute speedup ratios (baseline / optimized) and relative percentage improvements
+# Compute speedups and differences (WITH_PAT - WITHOUT_PAT)
 SPEEDUP_RTIME_RATIO=$(LC_ALL=C awk -v base="$AVG_RTIME_WITHOUT_PAT" -v opt="$AVG_RTIME_WITH_PAT" 'BEGIN {
   if (opt > 0) printf "%.4fx", base / opt; else print "N/A"
 }')
@@ -590,15 +781,45 @@ SPEEDUP_WALL_PCT=$(LC_ALL=C awk -v base="$AVG_WALL_WITHOUT_PAT" -v opt="$AVG_WAL
   if (base > 0) printf "%.2f%%", ((base - opt) / base) * 100.0; else print "N/A"
 }')
 
+DIFF_BUILD_TIME=$(format_diff "$BUILD_TIME_WITHOUT_PAT" "$BUILD_TIME_WITH_PAT" "s" 6)
+DIFF_BIN_SIZE=$(format_diff "$BIN_SIZE_WITHOUT_PAT" "$BIN_SIZE_WITH_PAT" "bytes" 0)
+DIFF_RTIME=$(format_diff "$AVG_RTIME_WITHOUT_PAT" "$AVG_RTIME_WITH_PAT" "s" 6)
+DIFF_WALL=$(format_diff "$AVG_WALL_WITHOUT_PAT" "$AVG_WALL_WITH_PAT" "s" 6)
+DIFF_PF=$(format_diff "$AVG_PF_WITHOUT_PAT" "$AVG_PF_WITH_PAT" "faults" 1)
+DIFF_MINF=$(format_diff "$AVG_MINF_WITHOUT_PAT" "$AVG_MINF_WITH_PAT" "faults" 1)
+DIFF_MAJF=$(format_diff "$AVG_MAJF_WITHOUT_PAT" "$AVG_MAJF_WITH_PAT" "faults" 1)
+DIFF_CREF=$(format_diff "$AVG_CREF_WITHOUT_PAT" "$AVG_CREF_WITH_PAT" "refs" 1)
+DIFF_CMISS=$(format_diff "$AVG_CMISS_WITHOUT_PAT" "$AVG_CMISS_WITH_PAT" "misses" 1)
+
 echo ""
 echo "=========================================="
 echo "=== ARNNDN BENCHMARK RESULTS (${NUM_RUNS} RUNS) ==="
 echo "=========================================="
-echo "Avg rtime (FFmpeg -benchmark) WITHOUT pat.pat (smr-cc) : ${AVG_RTIME_WITHOUT_PAT} s"
-echo "Avg rtime (FFmpeg -benchmark) WITH pat.pat    (smr-cc) : ${AVG_RTIME_WITH_PAT} s"
-echo "Speedup (avg rtime)                                    : ${SPEEDUP_RTIME_RATIO} (${SPEEDUP_RTIME_PCT} improvement)"
+echo "WITHOUT_PAT : CC=${CC_WITHOUT_PAT} | FLAGS='${FLAGS_WITHOUT_PAT}' | SMR_CC_FLAGS='${SMR_CC_FLAGS_WITHOUT_PAT}'"
+echo "WITH_PAT    : CC=${CC_WITH_PAT} | FLAGS='${FLAGS_WITH_PAT}' | SMR_CC_FLAGS='${SMR_CC_FLAGS_WITH_PAT}'"
 echo "------------------------------------------"
-echo "Avg wall-clock time WITHOUT pat.pat (smr-cc)           : ${AVG_WALL_WITHOUT_PAT} s"
-echo "Avg wall-clock time WITH pat.pat    (smr-cc)           : ${AVG_WALL_WITH_PAT} s"
-echo "Speedup (avg wall-clock)                               : ${SPEEDUP_WALL_RATIO} (${SPEEDUP_WALL_PCT} improvement)"
+echo "Compilation time WITHOUT pat.pat              : ${BUILD_TIME_WITHOUT_PAT} s"
+echo "Compilation time WITH pat.pat                 : ${BUILD_TIME_WITH_PAT} s"
+echo "Difference (WITH - WITHOUT)                   : ${DIFF_BUILD_TIME}"
+echo "------------------------------------------"
+echo "Binary size WITHOUT pat.pat                   : $(format_bytes "$BIN_SIZE_WITHOUT_PAT")"
+echo "Binary size WITH pat.pat                      : $(format_bytes "$BIN_SIZE_WITH_PAT")"
+echo "Difference (WITH - WITHOUT)                   : ${DIFF_BIN_SIZE}"
+echo "------------------------------------------"
+echo "Avg rtime (FFmpeg -benchmark) WITHOUT pat.pat : ${AVG_RTIME_WITHOUT_PAT} s"
+echo "Avg rtime (FFmpeg -benchmark) WITH pat.pat    : ${AVG_RTIME_WITH_PAT} s"
+echo "Difference (WITH - WITHOUT)                   : ${DIFF_RTIME}"
+echo "Speedup (avg rtime)                           : ${SPEEDUP_RTIME_RATIO} (${SPEEDUP_RTIME_PCT} improvement)"
+echo "------------------------------------------"
+echo "Avg wall-clock time WITHOUT pat.pat           : ${AVG_WALL_WITHOUT_PAT} s"
+echo "Avg wall-clock time WITH pat.pat              : ${AVG_WALL_WITH_PAT} s"
+echo "Difference (WITH - WITHOUT)                   : ${DIFF_WALL}"
+echo "Speedup (avg wall-clock)                      : ${SPEEDUP_WALL_RATIO} (${SPEEDUP_WALL_PCT} improvement)"
+echo "------------------------------------------"
+echo "Memory usage via perf (avg over ${NUM_RUNS} runs):"
+echo "  page-faults      WITHOUT / WITH / diff      : ${AVG_PF_WITHOUT_PAT} / ${AVG_PF_WITH_PAT} / ${DIFF_PF}"
+echo "  minor-faults     WITHOUT / WITH / diff      : ${AVG_MINF_WITHOUT_PAT} / ${AVG_MINF_WITH_PAT} / ${DIFF_MINF}"
+echo "  major-faults     WITHOUT / WITH / diff      : ${AVG_MAJF_WITHOUT_PAT} / ${AVG_MAJF_WITH_PAT} / ${DIFF_MAJF}"
+echo "  cache-references WITHOUT / WITH / diff      : ${AVG_CREF_WITHOUT_PAT} / ${AVG_CREF_WITH_PAT} / ${DIFF_CREF}"
+echo "  cache-misses     WITHOUT / WITH / diff      : ${AVG_CMISS_WITHOUT_PAT} / ${AVG_CMISS_WITH_PAT} / ${DIFF_CMISS}"
 echo "=========================================="
