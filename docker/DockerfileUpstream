@@ -65,6 +65,11 @@ RUN apt-get update && apt-get install -y \
  && test -x "$PERF_BIN" \
  && ln -sf "$PERF_BIN" /usr/local/bin/perf
 
+# Tools for benchmarks/measure.py, last so that adding one does not rebuild
+# LLVM.
+RUN apt-get update && apt-get install -y valgrind \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /root
 
 CMD ["/bin/bash"]

@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <regex>
+#include <sstream>
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/Visitors.h>
 #include <string>
@@ -47,6 +49,55 @@ FrontendInterface *Manager::getFrontend(const std::string &Language) {
   // No compatible frontend: log and fail.
   error(Msg::FRONT_USUPP_LANG, Language);
   return nullptr;
+}
+
+namespace {
+
+// The inlining keyword of a printed function: `cir.func no_inline ... @f(`.
+// NOLINTNEXTLINE(cert-err58-cpp)
+const std::regex FuncLine(
+    R"(^(\s*cir\.func )((?:no_inline|always_inline|inline_hint) )?(.*?@)([^(\s]+)\()");
+
+std::string readAll(FILE *Pipe) {
+  std::array<char, 4096> Buffer{};
+  std::string Text;
+  while (fgets(Buffer.data(), Buffer.size(), Pipe) != nullptr)
+    Text += Buffer.data();
+  return Text;
+}
+
+} // namespace
+
+std::string Manager::restoreInlining(const std::string &Code,
+                                     const std::string &InlineCommand) {
+  FILE *Pipe = popen(InlineCommand.c_str(), "r");
+  if (Pipe == nullptr)
+    return Code;
+  std::string Reference = readAll(Pipe);
+  if (pclose(Pipe) != 0)
+    return Code;
+
+  // How each function is inlined in the reference.
+  std::map<std::string, std::string> Kinds;
+  std::istringstream RefLines(Reference);
+  std::smatch Match;
+  for (std::string Line; std::getline(RefLines, Line);)
+    if (std::regex_search(Line, Match, FuncLine))
+      Kinds[Match[4]] = Match[2];
+
+  std::string Result;
+  std::istringstream Lines(Code);
+  for (std::string Line; std::getline(Lines, Line);) {
+    if (std::regex_search(Line, Match, FuncLine)) {
+      auto Kind = Kinds.find(Match[4]);
+      if (Kind != Kinds.end())
+        Line = std::string(Match.prefix()) + std::string(Match[1]) +
+               Kind->second + std::string(Match[3]) + std::string(Match[4]) +
+               "(" + std::string(Match.suffix());
+    }
+    Result += Line + "\n";
+  }
+  return Result;
 }
 
 int Manager::compile(const std::string &Lang, std::string &Code) {
@@ -96,6 +147,10 @@ int Manager::compile(const std::string &Lang, std::string &Code) {
   while (fgets(Buffer.data(), BUFF_SIZE, Pipe) != nullptr)
     Code += Buffer.data();
   pclose(Pipe);
+
+  auto InlineCommand = Frontend->getInlineCommand(TempName);
+  if (!InlineCommand.empty())
+    Code = restoreInlining(Code, InlineCommand);
 
   // Remove o arquivo temporário após o término do uso
   std::remove(TempName.c_str());

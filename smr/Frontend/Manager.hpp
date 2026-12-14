@@ -40,6 +40,11 @@ private:
 
   static bool regionsHaveAtMostOneBlock(mlir::ModuleOp Module);
 
+  /// \brief Give each function of Code the inlining keyword it has in the
+  /// output of InlineCommand, the same source compiled so that it keeps it.
+  static std::string restoreInlining(const std::string &Code,
+                                     const std::string &InlineCommand);
+
 public:
   /// \brief Check if source language is supported.
   ///

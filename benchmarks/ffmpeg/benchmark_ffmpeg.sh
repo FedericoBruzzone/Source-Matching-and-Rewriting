@@ -23,7 +23,7 @@ set -euo pipefail
 #   SMR_CC_FLAGS_WITHOUT_PAT  - SMR_CC_FLAGS for WITHOUT_PAT (default: "")
 #   SMR_CC_FLAGS_WITH_PAT     - SMR_CC_FLAGS for WITH_PAT (default: "")
 #   STD_CLANG                 - Base clang for configure/fallbacks (default: clang)
-#   PAT_FILE                  - Fallback path to .pat file or directory (default: ./pat.pat)
+#   PAT_FILE                  - Fallback path to .pat file or directory (default: ./vectorize.pat)
 #   NUM_RUNS                  - Number of benchmark iterations per phase (default: 10)
 #   DURATION                  - Synthetic test media duration in seconds (default: 6180)
 #   MODEL_FILE                - Optional path to a local RNNoise model file (std.rnnn)
@@ -44,7 +44,7 @@ FLAGS_WITH_PAT="${FLAGS_WITH_PAT--O3}"
 SMR_CC_FLAGS_WITHOUT_PAT="${SMR_CC_FLAGS_WITHOUT_PAT-}"
 SMR_CC_FLAGS_WITH_PAT="${SMR_CC_FLAGS_WITH_PAT-}"
 
-PAT_INPUT="${1:-${PAT_FILE:-./pat.pat}}"
+PAT_INPUT="${1:-${PAT_FILE:-./vectorize.pat}}"
 NUM_RUNS="${NUM_RUNS:-10}"
 DURATION="${DURATION:-6180}"
 USER_MODEL_FILE="${MODEL_FILE:-}"

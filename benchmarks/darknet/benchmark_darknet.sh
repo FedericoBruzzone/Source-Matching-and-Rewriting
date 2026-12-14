@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: ./benchmark_darknet.sh [path/to/pat.pat]
+# Usage: ./benchmark_darknet.sh [path/to/gemm.pat]
 #
 # Configurable environment variables:
 #   CC_WITHOUT_PAT            Compiler for WITHOUT_PAT (default: clang)
@@ -22,7 +22,7 @@ FLAGS_WITH_PAT="${FLAGS_WITH_PAT--O3}"
 SMR_CC_FLAGS_WITHOUT_PAT="${SMR_CC_FLAGS_WITHOUT_PAT-}"
 SMR_CC_FLAGS_WITH_PAT="${SMR_CC_FLAGS_WITH_PAT-}"
 
-PAT_FILE="${1:-${PAT_FILE:-./pat.pat}}"
+PAT_FILE="${1:-${PAT_FILE:-./gemm.pat}}"
 NUM_RUNS="${NUM_RUNS:-10}"
 PERF_EVENTS="${PERF_EVENTS:-page-faults,minor-faults,major-faults,cache-references,cache-misses}"
 

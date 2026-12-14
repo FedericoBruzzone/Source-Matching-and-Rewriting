@@ -547,6 +547,20 @@ struct FastMathPass
       return;
     }
 
+    // The rewrites above are what CIR can do by itself. Most of the benefit of
+    // fast math comes later, from LLVM: reassociating a reduction is what lets
+    // the loop vectorizer vectorize it. The flags carry the permission there.
+    // The pass only sees the code of the pattern, so they reach nothing else.
+    auto Fast = cir::FastMathFlagsAttr::get(Ctx, cir::FastMathFlags::fast);
+    getOperation()->walk([&](mlir::Operation *Op) {
+      auto Names = Op->getName().getAttributeNames();
+      if (!llvm::is_contained(Names, "fastmath_flags") ||
+          Op->getAttr("fastmath_flags") == Fast)
+        return;
+      Op->setAttr("fastmath_flags", Fast);
+      ++Rewrites;
+    });
+
     if (Changed)
       *Changed += Rewrites;
   }

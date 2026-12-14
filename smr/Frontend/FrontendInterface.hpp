@@ -34,6 +34,14 @@ public:
   /// \return String with the compilation command.
   virtual std::string getCommand(std::string Filepath) = 0;
 
+  /// \brief Get a command whose output tells how each function should be
+  /// inlined, when the main command loses it (empty if it does not).
+  ///
+  /// \param Filepath Path to the file to be compiled.
+  virtual std::string getInlineCommand(std::string /*Filepath*/) {
+    return "";
+  }
+
   /// \brief Get if and to which operand an operation reads from.
   ///
   /// \param op Operation to be consulted.

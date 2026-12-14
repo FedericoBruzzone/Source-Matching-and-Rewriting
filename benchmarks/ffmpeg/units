@@ -1,0 +1,3 @@
+*libavutil/float_scalarproduct.c
+*libavutil/float_dsp.c
+*libavfilter/af_arnndn.c
